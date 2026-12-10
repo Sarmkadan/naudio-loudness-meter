@@ -8,7 +8,7 @@ namespace NAudio.Loudness;
 /// Calculates the Loudness Range (LRA) according to EBU R128 / ITU‑R BS.1770.
 /// The algorithm follows the specification:
 ///   1. Apply an absolute gate (default –70 LUFS).
-///   2. From the remaining values, apply a relative gate (max – 20 LU).
+///   2. From the remaining values, apply a relative gate (energy-domain mean – 20 LU).
 ///   3. Compute the 10 th and 95 th percentiles of the gated short‑term loudness values.
 ///   4. LRA = 95 th percentile – 10 th percentile.
 /// </summary>
@@ -17,7 +17,7 @@ public static class LoudnessRangeCalculator
     // Absolute gate threshold in LUFS (values below are discarded)
     private const double AbsoluteGateThreshold = LoudnessConstants.LraAbsoluteGateThreshold;
 
-    // Relative gate offset in LU (values more than 20 LU below the gated maximum are discarded)
+    // Relative gate offset in LU (values more than 20 LU below the energy-domain mean of the absolute-gated values are discarded)
     private const double RelativeGateOffset = LoudnessConstants.LraRelativeGateOffset;
 
     /// <summary>
@@ -89,14 +89,15 @@ public static class LoudnessRangeCalculator
     /// <returns>A sequence of values that survive both gating stages.</returns>
     private static IEnumerable<double> ApplyGating(IEnumerable<double> values)
     {
-        // Absolute gate: keep only values above the absolute threshold.
-        var absoluteGated = values.Where(v => v > AbsoluteGateThreshold).ToArray();
+        // Absolute gate: keep values at or above the absolute threshold.
+        var absoluteGated = values.Where(v => v >= AbsoluteGateThreshold).ToArray();
         if (absoluteGated.Length == 0)
             return Enumerable.Empty<double>();
 
-        // Relative gate: keep values that are within RelativeGateOffset LU of the maximum gated value.
-        double max = absoluteGated.Max();
-        double relativeThreshold = max + RelativeGateOffset; // RelativeGateOffset is negative.
+        // Relative gate: the energy-domain mean of the absolute-gated values minus RelativeGateOffset LU.
+        // 10 * log10(mean(10^(L/10))) averages power, not the LUFS values themselves.
+        double meanPower = absoluteGated.Average(v => Math.Pow(10.0, v / 10.0));
+        double relativeThreshold = 10.0 * Math.Log10(meanPower) + RelativeGateOffset; // RelativeGateOffset is negative.
         return absoluteGated.Where(v => v >= relativeThreshold);
     }
 

@@ -74,9 +74,9 @@ public class LoudnessRangeCalculatorTests
     public void ComputeLoudnessRange_TwoValuesAboveGate_ReturnsDifference()
     {
         // Arrange - two values survive absolute gate and relative gate
-        // Absolute gate (-70): keeps values > -70
-        // Relative gate (max - 10): keeps values >= (max - 10)
-        // For values [-60, -50]: max = -50, relativeThreshold = -60, both values kept
+        // Absolute gate (-70): keeps values >= -70
+        // Relative gate (energy mean - 20 LU): mean power of [-60, -50] is ~-52.6 LUFS,
+        // so relativeThreshold is ~-72.6 and both values are kept
         var values = new double[] { -80.0, -60.0, -50.0, -80.0, -80.0 };
 
         // Act
@@ -96,8 +96,8 @@ public class LoudnessRangeCalculatorTests
         // Act
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
-        // Assert - absolute gate keeps [-60,-40,-20,-10]; relative gate (max=-10, threshold=-20)
-        // then drops -60 and -40, leaving [-20,-10] -> p10=-19, p95=-10.5 -> LRA = 8.5
+        // Assert - absolute gate keeps [-60,-40,-20,-10]; energy mean is ~-15.6 LUFS, so the
+        // relative threshold is ~-35.6 and drops -60 and -40, leaving [-20,-10] -> p10=-19, p95=-10.5 -> LRA = 8.5
         Assert.Equal(8.5, lra, 2);
     }
 
@@ -105,14 +105,14 @@ public class LoudnessRangeCalculatorTests
     public void ComputeLoudnessRange_WithRelativeGate_ExcludesOutliers()
     {
         // Arrange - values where some should be excluded by relative gate
-        // Max is -20, relative gate is -30 (max - 10), so -40 should be excluded
+        // Energy mean is ~-23.8 LUFS, so the relative threshold is ~-43.8 and -40 survives
         var values = new double[] { -20.0, -25.0, -30.0, -40.0, -22.0 };
 
         // Act
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
-        // Assert - with -20 LU relative gate offset: max=-20, threshold=-40,
-        // all 5 values survive: [-40,-30,-25,-22,-20]
+        // Assert - with -20 LU relative gate offset from the energy mean, all 5 values
+        // survive: [-40,-30,-25,-22,-20]
         // p10=pos 0.4: -40+0.4*10=-36, p95=pos 3.8: -22+0.8*2=-20.4, LRA=15.6
         Assert.Equal(15.6, lra, 1);
     }
@@ -143,10 +143,10 @@ public class LoudnessRangeCalculatorTests
         // Act
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
-        // Assert - absolute gate keeps [-50..-10]; relative gate (max=-10,
-        // threshold=-30) keeps [-30,-25,-20,-15,-10] (5 values)
-        // p10=pos 0.4: -30+0.4*5=-28, p95=pos 3.8: -15+0.8*5=-11, LRA=17.0
-        Assert.Equal(17.0, lra, 1);
+        // Assert - absolute gate keeps [-50..-10]; energy mean is ~-17.9 LUFS, so the relative
+        // threshold is ~-37.9 and keeps [-35,-30,-25,-20,-15,-10] (6 values)
+        // p10=pos 0.5: -35+0.5*5=-32.5, p95=pos 4.75: -15+0.75*5=-11.25, LRA=21.25
+        Assert.Equal(21.25, lra, 2);
     }
 
     [Fact]
@@ -159,7 +159,7 @@ public class LoudnessRangeCalculatorTests
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
         // Assert - max=-10, relative threshold=-30 (with -20 LU offset),
-        // all 5 values survive: [-30,-30,-30,-10,-10]
+        // energy mean is ~-13.9 LUFS, threshold ~-33.9, so all 5 values survive: [-30,-30,-30,-10,-10]
         // p10=pos 0.4: -30+0.4*0=-30, p95=pos 3.8: -10+0.8*0=-10, LRA=20.0
         Assert.Equal(20.0, lra, 1);
     }
@@ -173,11 +173,44 @@ public class LoudnessRangeCalculatorTests
         // Act
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
-        // Assert - -70 fails the absolute gate (not > -70); of the survivors
-        // [-60,-50,-40,-30], the relative gate (max=-30, threshold=-50) keeps
-        // [-50,-40,-30] (3 values)
+        // Assert - -70 passes the absolute gate (>= -70); energy mean of [-70,-60,-50,-40,-30]
+        // is ~-36.5 LUFS, so the relative threshold is ~-56.5 and keeps [-50,-40,-30] (3 values)
         // p10=pos 0.2: -50+0.2*10=-48, p95=pos 1.9: -40+0.9*10=-31, LRA=17.0
         Assert.Equal(17.0, lra, 1);
+    }
+
+    [Fact]
+    public void ComputeLoudnessRange_ValueExactlyAtAbsoluteGate_IsKept()
+    {
+        // Arrange - -70 LUFS sits exactly on the absolute gate, which is inclusive (>= -70)
+        var values = new double[] { -70.0, -60.0 };
+
+        // Act
+        double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
+
+        // Assert - both survive (energy mean ~-62.6 LUFS, threshold ~-82.6);
+        // p10=-69, p95=-60.5 -> LRA = 8.5
+        Assert.Equal(8.5, lra, 2);
+    }
+
+    [Fact]
+    public void ComputeLoudnessRange_SingleLoudOutlier_DoesNotDropQuietMaterial()
+    {
+        // Arrange - 100 values: 49 at -40 LUFS, 50 at -25 LUFS, and one +10 LU outlier at -15 LUFS
+        var values = new double[100];
+        for (int i = 0; i < 49; i++)
+            values[i] = -40.0;
+        for (int i = 49; i < 99; i++)
+            values[i] = -25.0;
+        values[99] = -15.0;
+
+        // Act
+        double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
+
+        // Assert - energy mean is ~-27.1 LUFS, so the relative threshold is ~-47.1 and the -40 values
+        // survive. Sorted gated values: 49 x -40, 50 x -25, 1 x -15.
+        // p10=pos 9.9: -40, p95=pos 94.05: -25 -> LRA = 15.0
+        Assert.Equal(15.0, lra, 2);
     }
 
     // Note: Percentile method is private in LoudnessRangeCalculator.
@@ -210,8 +243,8 @@ public class LoudnessRangeCalculatorTests
         double lra = LoudnessRangeCalculator.ComputeLoudnessRange(values);
 
         // Assert - -Infinity values are removed by the absolute gate (-70 LUFS);
-        // of [-65, -50], the relative gate (max=-50, threshold=-70 with -20 LU offset)
-        // keeps both values: [-65, -50]
+        // of [-65, -50], the energy mean is ~-52.9 LUFS, so the relative threshold is ~-72.9
+        // and both values are kept: [-65, -50]
         // p10=pos 0.1: -65+0.1*15=-63.5, p95=pos 0.95: -65+0.95*15=-50.75, LRA=12.75
         Assert.Equal(12.75, lra, 1);
     }
