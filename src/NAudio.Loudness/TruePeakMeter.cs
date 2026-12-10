@@ -1,4 +1,3 @@
-using System.Text.Json.Serialization;
 using NAudio.Loudness;
 
 /// <summary>
@@ -52,10 +51,9 @@ public sealed class TruePeakMeter
     private double _samplePeak;
 
     /// <summary>
-    /// Parameterless constructor for JSON deserialization. Creates a single-channel meter at
-    /// <see cref="LoudnessConstants.DefaultSampleRate"/> (48 kHz, 4x oversampling).
+    /// Creates a single-channel meter at <see cref="LoudnessConstants.DefaultSampleRate"/>
+    /// (48 kHz, 4x oversampling). Carries no state across serialization.
     /// </summary>
-    [JsonConstructor]
     public TruePeakMeter() : this(1) { }
 
     /// <summary>
@@ -95,8 +93,12 @@ public sealed class TruePeakMeter
     /// Processes a block of interleaved samples, updating the peak measurements.
     /// </summary>
     /// <param name="interleaved">Interleaved samples in the range [-1, 1].</param>
+    /// <exception cref="ArgumentException">The sample count is not a multiple of the channel count.</exception>
     public void AddSamples(ReadOnlySpan<float> interleaved)
     {
+        if (interleaved.Length % _channels != 0)
+            throw new ArgumentException("Sample count must be a multiple of channel count.", nameof(interleaved));
+
         int frames = interleaved.Length / _channels;
         for (int f = 0; f < frames; f++)
         {

@@ -248,6 +248,52 @@ public class TruePeakMeterTests
     }
 
     /// <summary>
+    /// Verifies that a sample count that is not a multiple of the channel count throws
+    /// instead of silently dropping the trailing partial frame.
+    /// </summary>
+    [Fact]
+    public void AddSamples_MisalignedInput_ThrowsArgumentException()
+    {
+        // Arrange
+        var meter = new TruePeakMeter(2);
+        float[] samples = new float[7]; // 3 full stereo frames plus 1 stray sample
+
+        // Act
+        var ex = Assert.Throws<ArgumentException>(() => meter.AddSamples(samples));
+
+        // Assert
+        Assert.Equal("interleaved", ex.ParamName);
+        Assert.Equal(double.NegativeInfinity, meter.TruePeakDb);
+    }
+
+    /// <summary>
+    /// Verifies that feeding an aligned signal in several blocks gives the same true peak
+    /// as feeding it in one call, because the filter history carries across calls.
+    /// </summary>
+    [Fact]
+    public void AddSamples_SplitAcrossCalls_MatchesSingleCall()
+    {
+        // Arrange
+        const int channels = 2;
+        float[] signal = SignalGenerator.Sine(Fs / 4.0, 1.0, Fs, 0.2, channels, Math.PI / 4.0);
+        var whole = new TruePeakMeter(channels, Fs);
+        var split = new TruePeakMeter(channels, Fs);
+
+        // Act
+        whole.AddSamples(signal);
+        int chunkSamples = 2 * channels * 10; // 10-frame chunks, so every block stays frame-aligned
+        for (int offset = 0; offset < signal.Length; offset += chunkSamples)
+        {
+            int length = Math.Min(chunkSamples, signal.Length - offset);
+            split.AddSamples(signal.AsSpan(offset, length));
+        }
+
+        // Assert
+        Assert.Equal(whole.TruePeakDb, split.TruePeakDb);
+        Assert.Equal(whole.SamplePeakDb, split.SamplePeakDb);
+    }
+
+    /// <summary>
     /// Verifies that true peak linear value is accessible.
     /// </summary>
     [Fact]
