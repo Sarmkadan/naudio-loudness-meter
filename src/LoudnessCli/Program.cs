@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 
 if (args.Length == 0 || args[0] == "-h" || args[0] == "--help")
@@ -138,14 +139,14 @@ static int Scan(string[] a)
         Console.WriteLine("File\tIntegrated LUFS\tLoudness Range LU\tTrue Peak dBTP");
         foreach (var (_, filePath, result) in results)
         {
-            Console.WriteLine($"{Path.GetFileName(filePath)}\t{Fmt(result.IntegratedLufs)}\t{result.LoudnessRange,7:0.0}\t{Fmt(result.TruePeakDb)}");
+            Console.WriteLine($"{Path.GetFileName(filePath)}\t{Fmt(result.IntegratedLufs)}\t{Num(result.LoudnessRange)}\t{Fmt(result.TruePeakDb)}");
         }
         if (results.Count > 0)
         {
             // Silent files report -inf LUFS/dBTP; leave them out of the averages so one
             // silent file does not turn the whole summary into -inf.
             var analyses = results.Select(r => r.Analysis).ToList();
-            Console.WriteLine($"Summary\t{Fmt(FiniteMean(analyses.Select(a => a.IntegratedLufs)))}\t{analyses.Average(a => a.LoudnessRange),7:0.0}\t{Fmt(FiniteMean(analyses.Select(a => a.TruePeakDb)))}");
+            Console.WriteLine($"Summary\t{Fmt(FiniteMean(analyses.Select(a => a.IntegratedLufs)))}\t{Num(analyses.Average(a => a.LoudnessRange))}\t{Fmt(FiniteMean(analyses.Select(a => a.TruePeakDb)))}");
         }
     }
     Log(verbose, "scan", $"fileCount={files.Count} totalElapsedMs={commandTimer.ElapsedMilliseconds}");
@@ -174,25 +175,19 @@ static int Normalize(string[] a)
         return 1;
     }
 
-    double target;
-    if (positional.Length > 2)
+    double target = -23.0;
+    if (positional.Length > 2 && !CliArguments.TryParseTarget(positional[2], out target))
     {
-        string t = positional[2].ToLower();
-        if (t == "spotify" || t == "youtube") target = -14.0;
-        else if (t == "ebu") target = -23.0;
-        else if (t == "podcast") target = -16.0;
-        else if (!double.TryParse(t, out target))
-        {
-            Console.Error.WriteLine($"Invalid target: '{t}'. Must be a number or one of: spotify, ebu, youtube, podcast.");
-            return 1;
-        }
-    }
-    else
-    {
-        target = -23.0;
+        Console.Error.WriteLine($"Invalid target: '{positional[2]}'. Must be a finite number or one of: spotify, ebu, youtube, podcast.");
+        return 1;
     }
 
-    double ceiling = positional.Length > 3 ? double.Parse(positional[3]) : -1.0;
+    double ceiling = -1.0;
+    if (positional.Length > 3 && !CliArguments.TryParseFinite(positional[3], out ceiling))
+    {
+        Console.Error.WriteLine($"Invalid ceiling: '{positional[3]}'. Must be a finite number in dBTP, e.g. -1.");
+        return 1;
+    }
 
     var fileTimer = Stopwatch.StartNew();
     Log(verbose, "normalize", $"file={LogValue(input)} status=start");
@@ -334,7 +329,10 @@ static LoudnessAnalysis MeasureLoudnessWithProgress(AudioFileReader reader, bool
         meter.GatedBlockCount);
 }
 
-static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : $"{v,7:0.0}";
+static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : Num(v);
+
+// Fixed one decimal with '.' separator, right-aligned to 7 columns, independent of the machine's culture.
+static string Num(double v) => v.ToString("0.0", CultureInfo.InvariantCulture).PadLeft(7);
 
 // Mean of the finite values only; -inf when there are none.
 static double FiniteMean(IEnumerable<double> values)
@@ -343,7 +341,7 @@ static double FiniteMean(IEnumerable<double> values)
     return finite.Count == 0 ? double.NegativeInfinity : finite.Average();
 }
 
-static string SignedLu(double v) => (v >= 0 ? "+" : "") + v.ToString("0.0");
+static string SignedLu(double v) => (v >= 0 ? "+" : "") + v.ToString("0.0", CultureInfo.InvariantCulture);
 
 static void Log(bool verbose, string stage, string message)
 {
