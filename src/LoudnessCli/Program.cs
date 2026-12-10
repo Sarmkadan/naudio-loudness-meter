@@ -93,7 +93,10 @@ static int Scan(string[] a)
             }
 
             // Measure loudness with progress tracking
-            var result = MeasureLoudnessWithProgress(reader, showProgress, Path.GetFileName(file), duration, quiet);
+            IProgress<double>? progress = showProgress
+                ? new SyncProgress(p => Console.Error.Write($"\rProcessing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... {Math.Min(99, (int)(p * 100))}%"))
+                : null;
+            var result = reader.MeasureLoudness(progress: progress);
             results.Add((key, file, result));
 
             if (showProgress)
@@ -254,7 +257,7 @@ static int Compare(string[] a)
     try
     {
         using var readerA = new AudioFileReader(fileA);
-        analysisA = MeasureLoudnessWithProgress(readerA, false, Path.GetFileName(fileA), readerA.TotalTime, true);
+        analysisA = readerA.MeasureLoudness();
         Log(verbose, "compare", $"file={LogValue(fileA)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
     }
     catch (Exception ex)
@@ -268,7 +271,7 @@ static int Compare(string[] a)
     try
     {
         using var readerB = new AudioFileReader(fileB);
-        analysisB = MeasureLoudnessWithProgress(readerB, false, Path.GetFileName(fileB), readerB.TotalTime, true);
+        analysisB = readerB.MeasureLoudness();
         Log(verbose, "compare", $"file={LogValue(fileB)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
     }
     catch (Exception ex)
@@ -284,49 +287,6 @@ static int Compare(string[] a)
 
     Log(verbose, "compare", $"fileCount=2 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
     return 0;
-}
-
-static LoudnessAnalysis MeasureLoudnessWithProgress(AudioFileReader reader, bool showProgress, string fileName, TimeSpan duration, bool quiet)
-{
-    int channels = reader.WaveFormat.Channels;
-    var meter = new LoudnessMeter(reader.WaveFormat.SampleRate, channels);
-    var peak = new TruePeakMeter(channels, reader.WaveFormat.SampleRate);
-
-    var bufferFrames = 4096;
-    var buffer = new float[bufferFrames * channels];
-    int read;
-    long totalBytesRead = 0;
-    long totalBytes = reader.Length;
-
-    while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
-    {
-        var span = buffer.AsSpan(0, read);
-        meter.AddSamples(span);
-        peak.AddSamples(span);
-
-        totalBytesRead += read * sizeof(float);
-
-        if (showProgress && !quiet)
-        {
-            double percent = Math.Min(99, (int)(100.0 * totalBytesRead / totalBytes));
-            Console.Error.Write($"\rProcessing {fileName} ({duration:mm\\:ss}/{duration:mm\\:ss})... {percent}%");
-        }
-    }
-
-    if (showProgress && !quiet)
-    {
-        Console.Error.Write($"\rProcessing {fileName} ({duration:mm\\:ss}/{duration:mm\\:ss})... 100%\n");
-    }
-
-    return new LoudnessAnalysis(
-        meter.IntegratedLufs,
-        meter.LoudnessRange,
-        peak.TruePeakDb,
-        peak.SamplePeakDb,
-        meter.MomentaryLufs,
-        meter.ShortTermLufs,
-        meter.TotalBlockCount,
-        meter.GatedBlockCount);
 }
 
 static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : Num(v);
@@ -390,4 +350,11 @@ public class JsonLoudnessConverter : JsonConverter<double>
         else
             writer.WriteNumberValue(value);
     }
+}
+
+// Runs the callback on the calling thread. Progress<T> posts to the thread pool, which can
+// reorder the progress writes and the final line on stderr.
+internal sealed class SyncProgress(Action<double> callback) : IProgress<double>
+{
+    public void Report(double value) => callback(value);
 }

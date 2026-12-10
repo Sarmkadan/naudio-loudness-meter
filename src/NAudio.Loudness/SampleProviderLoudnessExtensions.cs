@@ -12,15 +12,22 @@ public static class SampleProviderLoudnessExtensions
     /// true-peak. The provider is consumed; wrap it if you need it afterwards.
     /// </summary>
     /// <param name="source">The sample provider to measure. Cannot be <see langword="null"/>.</param>
-    /// <param name="bufferFrames">Buffer size in frames per channel. Must be positive.</param>
-    /// <returns>A <see cref="LoudnessAnalysis"/> containing the measured loudness metrics.</returns>
+    /// <param name="bufferFrames">Buffer size in frames per channel. Must be positive. Reads larger than one 100 ms sub-block are split internally.</param>
+    /// <param name="progress">
+    /// Optional receiver for the fraction of the source consumed, from 0 to 1, reported after each read.
+    /// Only reported when <paramref name="source"/> is a <see cref="WaveStream"/> with a positive length; otherwise nothing is reported.
+    /// </param>
+    /// <returns>
+    /// A <see cref="LoudnessAnalysis"/> containing the measured loudness metrics. <c>MomentaryMax</c> and <c>ShortTermMax</c>
+    /// are the highest 400 ms and 3 s values seen during the whole source, sampled every 100 ms, not the value at the end.
+    /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="source"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="source"/> has a channel count outside 1 to <see cref="LoudnessConstants.MaxStreamChannels"/>
     /// or a sample rate outside <see cref="LoudnessConstants.MinSampleRate"/> to <see cref="LoudnessConstants.MaxSampleRate"/>,
     /// or <paramref name="bufferFrames"/> is not positive.
     /// </exception>
-    public static LoudnessAnalysis MeasureLoudness(this ISampleProvider source, int bufferFrames = 4096)
+    public static LoudnessAnalysis MeasureLoudness(this ISampleProvider source, int bufferFrames = 4096, IProgress<double>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         EnsureSupportedFormat(source, nameof(source));
@@ -30,16 +37,41 @@ public static class SampleProviderLoudnessExtensions
         }
 
         int channels = source.WaveFormat.Channels;
-        var meter = new LoudnessMeter(source.WaveFormat.SampleRate, channels);
-        var peak = new TruePeakMeter(channels, source.WaveFormat.SampleRate);
+        int sampleRate = source.WaveFormat.SampleRate;
+        var meter = new LoudnessMeter(sampleRate, channels);
+        var peak = new TruePeakMeter(channels, sampleRate);
+
+        // The momentary and short-term windows only change when a 100 ms sub-block completes.
+        // Feeding at most one sub-block per step and sampling after each step catches every
+        // value the window passes through, so a fade-out at the end cannot hide the maximum.
+        int maxStepFrames = Math.Max(1, sampleRate / 10);
+        double momentaryMax = double.NegativeInfinity;
+        double shortTermMax = double.NegativeInfinity;
 
         var buffer = new float[bufferFrames * channels];
+        var waveStream = source as WaveStream;
+        long totalBytes = waveStream?.Length ?? 0;
+        long consumedBytes = 0;
+
         int read;
         while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
         {
-            var span = buffer.AsSpan(0, read);
-            meter.AddSamples(span);
-            peak.AddSamples(span);
+            for (int offset = 0; offset < read; offset += maxStepFrames * channels)
+            {
+                int count = Math.Min(maxStepFrames * channels, read - offset);
+                var span = buffer.AsSpan(offset, count);
+                meter.AddSamples(span);
+                peak.AddSamples(span);
+
+                momentaryMax = Math.Max(momentaryMax, meter.MomentaryLufs);
+                shortTermMax = Math.Max(shortTermMax, meter.ShortTermLufs);
+            }
+
+            if (progress is not null && totalBytes > 0)
+            {
+                consumedBytes += (long)read * sizeof(float);
+                progress.Report(Math.Min(1.0, (double)consumedBytes / totalBytes));
+            }
         }
 
         return new LoudnessAnalysis(
@@ -47,8 +79,8 @@ public static class SampleProviderLoudnessExtensions
             meter.LoudnessRange,
             peak.TruePeakDb,
             peak.SamplePeakDb,
-            meter.MomentaryLufs,
-            meter.ShortTermLufs,
+            momentaryMax,
+            shortTermMax,
             meter.TotalBlockCount,
             meter.GatedBlockCount);
     }
