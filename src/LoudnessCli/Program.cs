@@ -43,19 +43,27 @@ static int Scan(string[] a)
     bool jsonOutput = a.Contains("--json");
     bool quiet = a.Contains("--quiet");
 
-    var files = new List<string>();
+    // Key is the path relative to the directory argument it was found under
+    // (or the argument itself for explicit files), so duplicate base names stay distinct.
+    var files = new List<(string Key, string FilePath)>();
+    int failed = 0;
     foreach (var arg in inputs)
     {
         if (Directory.Exists(arg))
         {
-            files.AddRange(Directory.EnumerateFiles(arg, "*.wav", SearchOption.AllDirectories));
+            foreach (var found in Directory.EnumerateFiles(arg, "*.wav", SearchOption.AllDirectories))
+            {
+                files.Add((Path.GetRelativePath(arg, found), found));
+            }
         }
         else if (File.Exists(arg))
         {
-            files.Add(arg);
+            files.Add((arg, arg));
         }
         else
         {
+            failed++;
+            Console.Error.WriteLine($"File not found: {arg}");
             Log(verbose, "scan", $"file={LogValue(arg)} status=skipped reason=not-found");
         }
     }
@@ -67,8 +75,8 @@ static int Scan(string[] a)
         return 1;
     }
 
-    var results = new List<LoudnessAnalysis>();
-    foreach (var file in files)
+    var results = new List<(string Key, string FilePath, LoudnessAnalysis Analysis)>();
+    foreach (var (key, file) in files)
     {
         var fileTimer = Stopwatch.StartNew();
         Log(verbose, "scan", $"file={LogValue(file)} status=start");
@@ -85,7 +93,7 @@ static int Scan(string[] a)
 
             // Measure loudness with progress tracking
             var result = MeasureLoudnessWithProgress(reader, showProgress, Path.GetFileName(file), duration, quiet);
-            results.Add(result);
+            results.Add((key, file, result));
 
             if (showProgress)
             {
@@ -96,20 +104,20 @@ static int Scan(string[] a)
         }
         catch (Exception ex)
         {
+            failed++;
             Console.Error.WriteLine($"Error processing {file}: {ex.Message}");
         }
     }
 
     if (jsonOutput)
     {
-        // Build a single JSON object where each property is the file name
+        // Build a single JSON object where each property is the relative file path
         // and its value is an object containing the full analysis.
+        // Failed files are omitted; the exit code reports them.
         var jsonObject = new Dictionary<string, object>();
-        for (int i = 0; i < files.Count; i++)
+        foreach (var (key, _, r) in results)
         {
-            var r = results[i];
-            var fileName = Path.GetFileName(files[i]);
-            jsonObject[fileName] = new
+            jsonObject[key] = new
             {
                 integratedLufs = r.IntegratedLufs,
                 momentaryMax = r.MomentaryMax,
@@ -128,22 +136,20 @@ static int Scan(string[] a)
     else
     {
         Console.WriteLine("File\tIntegrated LUFS\tLoudness Range LU\tTrue Peak dBTP");
-        double sumIntegratedLufs = 0;
-        double sumLoudnessRange = 0;
-        double sumTruePeakDb = 0;
-        int count = 0;
-        foreach (var result in results)
+        foreach (var (_, filePath, result) in results)
         {
-            Console.WriteLine($"{Path.GetFileName(result.ToString())}\t{Fmt(result.IntegratedLufs)}\t{result.LoudnessRange,7:0.0}\t{Fmt(result.TruePeakDb)}");
-            sumIntegratedLufs += result.IntegratedLufs;
-            sumLoudnessRange += result.LoudnessRange;
-            sumTruePeakDb += result.TruePeakDb;
-            count++;
+            Console.WriteLine($"{Path.GetFileName(filePath)}\t{Fmt(result.IntegratedLufs)}\t{result.LoudnessRange,7:0.0}\t{Fmt(result.TruePeakDb)}");
         }
-        Console.WriteLine($"Summary\t{Fmt(sumIntegratedLufs / count)}\t{sumLoudnessRange / count,7:0.0}\t{Fmt(sumTruePeakDb / count)}");
+        if (results.Count > 0)
+        {
+            // Silent files report -inf LUFS/dBTP; leave them out of the averages so one
+            // silent file does not turn the whole summary into -inf.
+            var analyses = results.Select(r => r.Analysis).ToList();
+            Console.WriteLine($"Summary\t{Fmt(FiniteMean(analyses.Select(a => a.IntegratedLufs)))}\t{analyses.Average(a => a.LoudnessRange),7:0.0}\t{Fmt(FiniteMean(analyses.Select(a => a.TruePeakDb)))}");
+        }
     }
     Log(verbose, "scan", $"fileCount={files.Count} totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-    return 0;
+    return failed > 0 ? 1 : 0;
 }
 
 static int Normalize(string[] a)
@@ -329,6 +335,13 @@ static LoudnessAnalysis MeasureLoudnessWithProgress(AudioFileReader reader, bool
 }
 
 static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : $"{v,7:0.0}";
+
+// Mean of the finite values only; -inf when there are none.
+static double FiniteMean(IEnumerable<double> values)
+{
+    var finite = values.Where(double.IsFinite).ToList();
+    return finite.Count == 0 ? double.NegativeInfinity : finite.Average();
+}
 
 static string SignedLu(double v) => (v >= 0 ? "+" : "") + v.ToString("0.0");
 
