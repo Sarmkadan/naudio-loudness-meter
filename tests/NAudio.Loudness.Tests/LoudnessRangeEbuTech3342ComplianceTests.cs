@@ -54,4 +54,47 @@ public class LoudnessRangeEbuTech3342ComplianceTests
         // Assert
         Assert.Equal(0.0, lra, 1);
     }
+
+    [Fact]
+    public void LoudnessMeter_LRA_SoftPassageFifteenLuBelowLoud_IsNotGatedOut()
+    {
+        // Arrange: 20 s at about -20 LUFS followed by 20 s at about -35 LUFS (1 kHz sine, mono).
+        // The 15 LU step is inside the EBU Tech 3342 relative gate (-20 LU below the energy mean),
+        // so the quiet passage must still count towards the range.
+        int sampleRate = 48000;
+        double loudAmplitude = Math.Pow(10.0, (-20.0 + 3.01) / 20.0);
+        double quietAmplitude = Math.Pow(10.0, (-35.0 + 3.01) / 20.0);
+        var meter = new LoudnessMeter(sampleRate, 1);
+
+        // Act
+        meter.AddSamples(SignalGenerator.Sine(1000, loudAmplitude, sampleRate, 20, 1));
+        meter.AddSamples(SignalGenerator.Sine(1000, quietAmplitude, sampleRate, 20, 1));
+        double lra = meter.LoudnessRange;
+
+        // Assert
+        _output.WriteLine($"Soft passage LRA = {lra:F2} LU (expected: about 15 LU)");
+        Assert.InRange(lra, 14.0, 16.0);
+    }
+
+    [Fact]
+    public void LoudnessMeter_LRA_UnequalPassages_SoftPassageBelowArithmeticMinusTenIsKept()
+    {
+        // Arrange: 40 s at about -20 LUFS followed by 20 s at about -38 LUFS.
+        // The arithmetic mean of the short-term values is about -26 LUFS, so a -10 LU gate
+        // on that mean would drop the -38 LUFS passage. The energy-domain mean is about -21.7 LUFS,
+        // and the -20 LU relative gate (about -41.7 LUFS) keeps it: expected LRA about 18 LU.
+        int sampleRate = 48000;
+        double loudAmplitude = Math.Pow(10.0, (-20.0 + 3.01) / 20.0);
+        double quietAmplitude = Math.Pow(10.0, (-38.0 + 3.01) / 20.0);
+        var meter = new LoudnessMeter(sampleRate, 1);
+
+        // Act
+        meter.AddSamples(SignalGenerator.Sine(1000, loudAmplitude, sampleRate, 40, 1));
+        meter.AddSamples(SignalGenerator.Sine(1000, quietAmplitude, sampleRate, 20, 1));
+        double lra = meter.LoudnessRange;
+
+        // Assert
+        _output.WriteLine($"Unequal passages LRA = {lra:F2} LU (expected: about 18 LU)");
+        Assert.InRange(lra, 17.0, 19.0);
+    }
 }

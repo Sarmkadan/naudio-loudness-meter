@@ -319,19 +319,21 @@ public sealed class LoudnessMeter
     }
 
     // EBU Tech 3342: LRA = P95 - P10 of short-term loudness values that clear
-    // an absolute (-70 LUFS) then relative (-20 LU) gate.
+    // an absolute (-70 LUFS) then relative (-20 LU) gate. The relative gate is
+    // measured from the energy-domain mean of the absolute-gated values.
     private double ComputeLoudnessRange()
     {
         if (_shortTermLoudness.Count == 0)
             return 0.0;
 
-        var shortTerm = _shortTermLoudness.Where(l => l >= _absoluteGateLufs).ToList();
+        var shortTerm = _shortTermLoudness.Where(l => l >= LoudnessConstants.LraAbsoluteGateThreshold).ToList();
 
         if (shortTerm.Count == 0)
             return 0.0;
 
-        double meanLoudness = shortTerm.Average();
-        double relGate = meanLoudness + _relativeGateLu;
+        // 10 * log10(mean(10^(L/10))): averages power, not the LUFS values themselves.
+        double meanPower = shortTerm.Average(l => Math.Pow(10.0, l / 10.0));
+        double relGate = 10.0 * Math.Log10(meanPower) + LoudnessConstants.LraRelativeGateOffset;
         var gated = shortTerm.Where(l => l >= relGate).OrderBy(l => l).ToList();
         if (gated.Count < 2)
             return 0.0;
