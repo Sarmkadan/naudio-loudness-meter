@@ -39,18 +39,82 @@ public sealed class LoudnessNormalizingSampleProvider : ISampleProvider
     /// </param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="source"/> is <c>null</c>.</exception>
     public LoudnessNormalizingSampleProvider(ISampleProvider source, double gainDb, double? truePeakCeilingDb = LoudnessConstants.DefaultTruePeakCeilingDbtp)
+        : this(source, gainDb, truePeakCeilingDb, double.PositiveInfinity)
+    {
+    }
+
+    /// <param name="source">Audio to normalize.</param>
+    /// <param name="gainDb">
+    /// Fixed gain to apply in dB. Positive values boost, negative values attenuate. The applied gain is reduced
+    /// by the true-peak ceiling and by <paramref name="maxBoostDb"/>; <see cref="IsGainClamped"/> reports whether it was.
+    /// </param>
+    /// <param name="truePeakCeilingDb">
+    /// If non‑null, the applied gain is limited so that the estimated true peak never exceeds this level in dBTP.
+    /// </param>
+    /// <param name="maxBoostDb">
+    /// Largest boost in dB that may be applied, zero or greater. Use <see cref="double.PositiveInfinity"/> for no cap.
+    /// Capping the boost stops near-silent input from being amplified into its noise floor.
+    /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBoostDb"/> is NaN or negative.</exception>
+    public LoudnessNormalizingSampleProvider(ISampleProvider source, double gainDb, double? truePeakCeilingDb, double maxBoostDb)
     {
         ArgumentNullException.ThrowIfNull(source);
+        if (double.IsNaN(maxBoostDb) || maxBoostDb < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxBoostDb), maxBoostDb, "Maximum boost must be zero or greater.");
+        }
 
         _source = source;
+        RequestedGainDb = gainDb;
+        MaxBoostDb = maxBoostDb;
         _gain = (float)Math.Pow(10.0, gainDb / LoudnessConstants.DbPerAmplitudeDecade);
         _limit = truePeakCeilingDb.HasValue;
         _ceilingLinear = _limit ? (float)Math.Pow(10.0, truePeakCeilingDb!.Value / LoudnessConstants.DbPerAmplitudeDecade) : 1.0f;
         _truePeakCeilingDb = truePeakCeilingDb ?? LoudnessConstants.DefaultTruePeakCeilingDbtp;
 
         // Calculate maximum safe gain to respect the ceiling
-        _maxGainLinear = (_limit && gainDb > 0) ? CalculateMaxSafeGainLinear(gainDb) : _gain;
+        float ceilingLimitedGain = (_limit && gainDb > 0) ? CalculateMaxSafeGainLinear(gainDb) : _gain;
+        float boostLimitedGain = (float)Math.Pow(10.0, maxBoostDb / LoudnessConstants.DbPerAmplitudeDecade);
+        _maxGainLinear = Math.Min(ceilingLimitedGain, boostLimitedGain);
+        IsGainClamped = _maxGainLinear < _gain;
     }
+
+    /// <summary>
+    /// Creates a provider that normalizes <paramref name="source"/> from its measured loudness to a named target preset.
+    /// The gain is <c>preset.TargetLufs - analysis.IntegratedLufs</c>, limited by the preset's true-peak ceiling and by <paramref name="maxBoostDb"/>.
+    /// </summary>
+    /// <param name="source">Audio to normalize.</param>
+    /// <param name="analysis">
+    /// Measurement of <paramref name="source"/>. Silent input (negative infinity LUFS) requests unbounded gain,
+    /// so the ceiling and <paramref name="maxBoostDb"/> set the result.
+    /// </param>
+    /// <param name="preset">The target to normalize to.</param>
+    /// <param name="maxBoostDb">Largest boost in dB that may be applied, zero or greater. Defaults to <see cref="LoudnessConstants.DefaultMaxBoostDb"/>.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/>, <paramref name="analysis"/> or <paramref name="preset"/> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="analysis"/> has a NaN integrated loudness.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBoostDb"/> is NaN or negative.</exception>
+    public LoudnessNormalizingSampleProvider(ISampleProvider source, LoudnessAnalysis analysis, LoudnessTargetPreset preset, double maxBoostDb = LoudnessConstants.DefaultMaxBoostDb)
+        : this(source, GainDbForPreset(analysis, preset), preset.TruePeakCeilingDbtp, maxBoostDb)
+    {
+    }
+
+    /// <summary>
+    /// Gets the gain in dB requested at construction, before the true-peak ceiling and boost cap are applied.
+    /// Negative values denote attenuation.
+    /// </summary>
+    public double RequestedGainDb { get; }
+
+    /// <summary>
+    /// Gets the largest boost in dB this provider may apply. Positive infinity means no cap.
+    /// </summary>
+    public double MaxBoostDb { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether the applied gain is smaller than <see cref="RequestedGainDb"/>,
+    /// because the true-peak ceiling or <see cref="MaxBoostDb"/> reduced it.
+    /// </summary>
+    public bool IsGainClamped { get; }
 
     /// <summary>
     /// Gets the actual gain that will be applied after ceiling constraints.
@@ -122,6 +186,23 @@ public sealed class LoudnessNormalizingSampleProvider : ISampleProvider
             buffer[offset + i] = v;
         }
         return read;
+    }
+
+    /// <summary>
+    /// Returns the gain in dB needed to move a measured source to a preset's integrated loudness target.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="analysis"/> or <paramref name="preset"/> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="analysis"/> has a NaN integrated loudness.</exception>
+    private static double GainDbForPreset(LoudnessAnalysis analysis, LoudnessTargetPreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(analysis);
+        ArgumentNullException.ThrowIfNull(preset);
+        if (double.IsNaN(analysis.IntegratedLufs))
+        {
+            throw new ArgumentException("Integrated loudness must not be NaN.", nameof(analysis));
+        }
+
+        return analysis.GainToReach(preset.TargetLufs);
     }
 
     /// <summary>

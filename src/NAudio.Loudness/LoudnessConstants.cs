@@ -175,6 +175,12 @@ namespace NAudio.Loudness
         public const double DefaultTruePeakCeilingDbtp = -1.0;
 
         /// <summary>
+        /// Default cap on the boost, in dB, that a target-preset normalizer may apply. Stops near-silent
+        /// input from being amplified into its noise floor. Library design value, not a standard clause.
+        /// </summary>
+        public const double DefaultMaxBoostDb = 20.0;
+
+        /// <summary>
         /// Margin subtracted from the true-peak ceiling in static gain limiting, in dB. This is a library
         /// design value that covers inter-sample overshoot, not a clause value from BS.1770-4 Annex 2.
         /// </summary>
