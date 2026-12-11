@@ -9,317 +9,329 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 
-if (args.Length == 0 || args[0] == "-h" || args[0] == "--help")
+public static class Program
 {
-    PrintUsage();
-    return 0;
-}
+    public static int Main(string[] args) => Run(args, Console.Out, Console.Error);
 
-switch (args[0])
-{
-    case "scan":
-        return Scan(args.Skip(1).ToArray());
-    case "normalize":
-        return Normalize(args.Skip(1).ToArray());
-    case "compare":
-        return Compare(args.Skip(1).ToArray());
-    default:
-        Console.Error.WriteLine($"Unknown command '{args[0]}'.");
-        PrintUsage();
-        return 1;
-}
-
-static int Scan(string[] a)
-{
-    var commandTimer = Stopwatch.StartNew();
-    bool verbose = a.Contains("--verbose");
-    var inputs = a.Where(arg => arg != "--json" && arg != "--quiet" && arg != "--verbose").ToArray();
-
-    if (inputs.Length < 1)
+    /// <summary>
+    /// Runs the CLI with the given arguments, writing results to <paramref name="stdout"/> and
+    /// diagnostics to <paramref name="stderr"/>. Returns the process exit code.
+    /// </summary>
+    public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        Console.Error.WriteLine("usage: loudness scan <input.wav> [input2.wav ...] or <directory> [--json] [--quiet] [--verbose]");
-        return 1;
+        if (args.Length == 0 || args[0] == "-h" || args[0] == "--help")
+        {
+            PrintUsage(stdout);
+            return 0;
+        }
+
+        switch (args[0])
+        {
+            case "scan":
+                return Scan(args.Skip(1).ToArray(), stdout, stderr);
+            case "normalize":
+                return Normalize(args.Skip(1).ToArray(), stdout, stderr);
+            case "compare":
+                return Compare(args.Skip(1).ToArray(), stdout, stderr);
+            default:
+                stderr.WriteLine($"Unknown command '{args[0]}'.");
+                PrintUsage(stdout);
+                return 1;
+        }
     }
 
-    bool jsonOutput = a.Contains("--json");
-    bool quiet = a.Contains("--quiet");
-
-    // Key is the path relative to the directory argument it was found under
-    // (or the argument itself for explicit files), so duplicate base names stay distinct.
-    var files = new List<(string Key, string FilePath)>();
-    int failed = 0;
-    foreach (var arg in inputs)
+    private static int Scan(string[] a, TextWriter stdout, TextWriter stderr)
     {
-        if (Directory.Exists(arg))
+        var commandTimer = Stopwatch.StartNew();
+        bool verbose = a.Contains("--verbose");
+        var inputs = a.Where(arg => arg != "--json" && arg != "--quiet" && arg != "--verbose").ToArray();
+
+        if (inputs.Length < 1)
         {
-            foreach (var found in Directory.EnumerateFiles(arg, "*.wav", SearchOption.AllDirectories))
+            stderr.WriteLine("usage: loudness scan <input.wav> [input2.wav ...] or <directory> [--json] [--quiet] [--verbose]");
+            return 1;
+        }
+
+        bool jsonOutput = a.Contains("--json");
+        bool quiet = a.Contains("--quiet");
+
+        // Key is the path relative to the directory argument it was found under
+        // (or the argument itself for explicit files), so duplicate base names stay distinct.
+        var files = new List<(string Key, string FilePath)>();
+        int failed = 0;
+        foreach (var arg in inputs)
+        {
+            if (Directory.Exists(arg))
             {
-                files.Add((Path.GetRelativePath(arg, found), found));
+                foreach (var found in Directory.EnumerateFiles(arg, "*.wav", SearchOption.AllDirectories))
+                {
+                    files.Add((Path.GetRelativePath(arg, found), found));
+                }
+            }
+            else if (File.Exists(arg))
+            {
+                files.Add((arg, arg));
+            }
+            else
+            {
+                failed++;
+                stderr.WriteLine($"File not found: {arg}");
+                Log(verbose, stderr, "scan", $"file={LogValue(arg)} status=skipped reason=not-found");
             }
         }
-        else if (File.Exists(arg))
+
+        if (files.Count == 0)
         {
-            files.Add((arg, arg));
+            stderr.WriteLine("No files found.");
+            Log(verbose, stderr, "scan", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+            return 1;
+        }
+
+        var results = new List<(string Key, string FilePath, LoudnessAnalysis Analysis)>();
+        foreach (var (key, file) in files)
+        {
+            var fileTimer = Stopwatch.StartNew();
+            Log(verbose, stderr, "scan", $"file={LogValue(file)} status=start");
+            try
+            {
+                using var reader = new AudioFileReader(file);
+                var duration = reader.TotalTime;
+                var showProgress = !quiet && duration.TotalSeconds > 10;
+
+                if (showProgress)
+                {
+                    stderr.Write($"Processing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... 0%");
+                }
+
+                // Measure loudness with progress tracking
+                IProgress<double>? progress = showProgress
+                    ? new SyncProgress(p => stderr.Write($"\rProcessing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... {Math.Min(99, (int)(p * 100))}%"))
+                    : null;
+                var result = reader.MeasureLoudness(progress: progress);
+                results.Add((key, file, result));
+
+                if (showProgress)
+                {
+                    stderr.Write($"\rProcessing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... 100%\n");
+                }
+
+                Log(verbose, stderr, "scan", $"file={LogValue(file)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                stderr.WriteLine($"Error processing {file}: {ex.Message}");
+            }
+        }
+
+        if (jsonOutput)
+        {
+            // Build a single JSON object where each property is the relative file path
+            // and its value is an object containing the full analysis.
+            // Failed files are omitted; the exit code reports them.
+            var jsonObject = new Dictionary<string, object>();
+            foreach (var (key, _, r) in results)
+            {
+                jsonObject[key] = new
+                {
+                    integratedLufs = r.IntegratedLufs,
+                    momentaryMax = r.MomentaryMax,
+                    shortTermMax = r.ShortTermMax,
+                    truePeakDb = r.TruePeakDb
+                };
+            }
+
+            var options = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Converters = { new JsonLoudnessConverter() }
+            };
+            stdout.WriteLine(JsonSerializer.Serialize(jsonObject, options));
         }
         else
         {
-            failed++;
-            Console.Error.WriteLine($"File not found: {arg}");
-            Log(verbose, "scan", $"file={LogValue(arg)} status=skipped reason=not-found");
+            stdout.WriteLine("File\tIntegrated LUFS\tLoudness Range LU\tTrue Peak dBTP");
+            foreach (var (_, filePath, result) in results)
+            {
+                stdout.WriteLine($"{Path.GetFileName(filePath)}\t{Fmt(result.IntegratedLufs)}\t{Num(result.LoudnessRange)}\t{Fmt(result.TruePeakDb)}");
+            }
+            if (results.Count > 0)
+            {
+                // Silent files report -inf LUFS/dBTP; leave them out of the averages so one
+                // silent file does not turn the whole summary into -inf.
+                var analyses = results.Select(r => r.Analysis).ToList();
+                stdout.WriteLine($"Summary\t{Fmt(FiniteMean(analyses.Select(a => a.IntegratedLufs)))}\t{Num(analyses.Average(a => a.LoudnessRange))}\t{Fmt(FiniteMean(analyses.Select(a => a.TruePeakDb)))}");
+            }
         }
+        Log(verbose, stderr, "scan", $"fileCount={files.Count} totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+        return failed > 0 ? 1 : 0;
     }
 
-    if (files.Count == 0)
+    private static int Normalize(string[] a, TextWriter stdout, TextWriter stderr)
     {
-        Console.Error.WriteLine("No files found.");
-        Log(verbose, "scan", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-        return 1;
-    }
+        var commandTimer = Stopwatch.StartNew();
+        bool verbose = a.Contains("--verbose");
+        var positional = a.Where(arg => arg != "--verbose").ToArray();
 
-    var results = new List<(string Key, string FilePath, LoudnessAnalysis Analysis)>();
-    foreach (var (key, file) in files)
-    {
+        if (positional.Length < 2)
+        {
+            stderr.WriteLine("usage: loudness normalize <input.wav> <output.wav> [targetLufs=-23|spotify|ebu|youtube|podcast] [ceilingDbtp=-1] [--verbose]");
+            return 1;
+        }
+
+        string input = positional[0], output = positional[1];
+
+        if (!File.Exists(input))
+        {
+            Log(verbose, stderr, "normalize", $"file={LogValue(input)} status=skipped reason=not-found");
+            Log(verbose, stderr, "normalize", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+            stderr.WriteLine($"File not found: {input}");
+            return 1;
+        }
+
+        double target = -23.0;
+        if (positional.Length > 2 && !CliArguments.TryParseTarget(positional[2], out target))
+        {
+            stderr.WriteLine($"Invalid target: '{positional[2]}'. Must be a finite number or one of: spotify, ebu, youtube, podcast.");
+            return 1;
+        }
+
+        double ceiling = -1.0;
+        if (positional.Length > 3 && !CliArguments.TryParseFinite(positional[3], out ceiling))
+        {
+            stderr.WriteLine($"Invalid ceiling: '{positional[3]}'. Must be a finite number in dBTP, e.g. -1.");
+            return 1;
+        }
+
         var fileTimer = Stopwatch.StartNew();
-        Log(verbose, "scan", $"file={LogValue(file)} status=start");
+        Log(verbose, stderr, "normalize", $"file={LogValue(input)} status=start");
+        double gain;
+        using (var probe = new AudioFileReader(input))
+        {
+            var measured = probe.ToSampleProvider().MeasureLoudness();
+            gain = measured.GainToReach(target);
+            stdout.WriteLine($"Measured {Fmt(measured.IntegratedLufs)} LUFS -> applying {SignedLu(gain)} LU");
+        }
+
+        using (var reader = new AudioFileReader(input))
+        {
+            var normalized = new LoudnessNormalizingSampleProvider(
+                reader.ToSampleProvider(), gain, ceiling);
+            WaveFileWriter.CreateWaveFile16(output, normalized);
+        }
+
+        stdout.WriteLine($"Wrote {output}");
+        Log(verbose, stderr, "normalize", $"file={LogValue(input)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
+        Log(verbose, stderr, "normalize", $"fileCount=1 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+        return 0;
+    }
+
+    private static int Compare(string[] a, TextWriter stdout, TextWriter stderr)
+    {
+        var commandTimer = Stopwatch.StartNew();
+        bool verbose = a.Contains("--verbose");
+        var positional = a.Where(arg => arg != "--verbose").ToArray();
+
+        // Expected: compare <fileA.wav> <fileB.wav> [mode]
+        if (positional.Length < 2)
+        {
+            stderr.WriteLine("usage: loudness compare <fileA.wav> <fileB.wav> [mode] [--verbose]");
+            return 1;
+        }
+
+        string fileA = positional[0];
+        string fileB = positional[1];
+        // mode argument is currently unused; kept for future extension
+        // string mode = a.Length > 2 ? a[2] : "all";
+
+        if (!File.Exists(fileA))
+        {
+            Log(verbose, stderr, "compare", $"file={LogValue(fileA)} status=skipped reason=not-found");
+            Log(verbose, stderr, "compare", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+            stderr.WriteLine($"File not found: {fileA}");
+            return 1;
+        }
+
+        if (!File.Exists(fileB))
+        {
+            Log(verbose, stderr, "compare", $"file={LogValue(fileB)} status=skipped reason=not-found");
+            Log(verbose, stderr, "compare", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+            stderr.WriteLine($"File not found: {fileB}");
+            return 1;
+        }
+
+        LoudnessAnalysis analysisA;
+        LoudnessAnalysis analysisB;
+
+        var fileTimer = Stopwatch.StartNew();
+        Log(verbose, stderr, "compare", $"file={LogValue(fileA)} status=start");
         try
         {
-            using var reader = new AudioFileReader(file);
-            var duration = reader.TotalTime;
-            var showProgress = !quiet && duration.TotalSeconds > 10;
-
-            if (showProgress)
-            {
-                Console.Error.Write($"Processing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... 0%");
-            }
-
-            // Measure loudness with progress tracking
-            IProgress<double>? progress = showProgress
-                ? new SyncProgress(p => Console.Error.Write($"\rProcessing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... {Math.Min(99, (int)(p * 100))}%"))
-                : null;
-            var result = reader.MeasureLoudness(progress: progress);
-            results.Add((key, file, result));
-
-            if (showProgress)
-            {
-                Console.Error.Write($"\rProcessing {Path.GetFileName(file)} ({duration:mm\\:ss}/{duration:mm\\:ss})... 100%\n");
-            }
-
-            Log(verbose, "scan", $"file={LogValue(file)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
+            using var readerA = new AudioFileReader(fileA);
+            analysisA = readerA.MeasureLoudness();
+            Log(verbose, stderr, "compare", $"file={LogValue(fileA)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
         }
         catch (Exception ex)
         {
-            failed++;
-            Console.Error.WriteLine($"Error processing {file}: {ex.Message}");
-        }
-    }
-
-    if (jsonOutput)
-    {
-        // Build a single JSON object where each property is the relative file path
-        // and its value is an object containing the full analysis.
-        // Failed files are omitted; the exit code reports them.
-        var jsonObject = new Dictionary<string, object>();
-        foreach (var (key, _, r) in results)
-        {
-            jsonObject[key] = new
-            {
-                integratedLufs = r.IntegratedLufs,
-                momentaryMax = r.MomentaryMax,
-                shortTermMax = r.ShortTermMax,
-                truePeakDb = r.TruePeakDb
-            };
+            stderr.WriteLine($"Error processing {fileA}: {ex.Message}");
+            return 1;
         }
 
-        var options = new JsonSerializerOptions
+        fileTimer.Restart();
+        Log(verbose, stderr, "compare", $"file={LogValue(fileB)} status=start");
+        try
         {
-            WriteIndented = true,
-            Converters = { new JsonLoudnessConverter() }
-        };
-        Console.WriteLine(JsonSerializer.Serialize(jsonObject, options));
-    }
-    else
-    {
-        Console.WriteLine("File\tIntegrated LUFS\tLoudness Range LU\tTrue Peak dBTP");
-        foreach (var (_, filePath, result) in results)
-        {
-            Console.WriteLine($"{Path.GetFileName(filePath)}\t{Fmt(result.IntegratedLufs)}\t{Num(result.LoudnessRange)}\t{Fmt(result.TruePeakDb)}");
+            using var readerB = new AudioFileReader(fileB);
+            analysisB = readerB.MeasureLoudness();
+            Log(verbose, stderr, "compare", $"file={LogValue(fileB)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
         }
-        if (results.Count > 0)
+        catch (Exception ex)
         {
-            // Silent files report -inf LUFS/dBTP; leave them out of the averages so one
-            // silent file does not turn the whole summary into -inf.
-            var analyses = results.Select(r => r.Analysis).ToList();
-            Console.WriteLine($"Summary\t{Fmt(FiniteMean(analyses.Select(a => a.IntegratedLufs)))}\t{Num(analyses.Average(a => a.LoudnessRange))}\t{Fmt(FiniteMean(analyses.Select(a => a.TruePeakDb)))}");
+            stderr.WriteLine($"Error processing {fileB}: {ex.Message}");
+            return 1;
         }
+
+        stdout.WriteLine("Metric\tFileA\tFileB\tDelta");
+        stdout.WriteLine($"Integrated LUFS\t{Fmt(analysisA.IntegratedLufs)}\t{Fmt(analysisB.IntegratedLufs)}\t{Fmt(analysisA.IntegratedLufs - analysisB.IntegratedLufs)}");
+        stdout.WriteLine($"True Peak dBTP\t{Fmt(analysisA.TruePeakDb)}\t{Fmt(analysisB.TruePeakDb)}\t{Fmt(analysisA.TruePeakDb - analysisB.TruePeakDb)}");
+        stdout.WriteLine($"Momentary Max LUFS\t{Fmt(analysisA.MomentaryMax)}\t{Fmt(analysisB.MomentaryMax)}\t{Fmt(analysisA.MomentaryMax - analysisB.MomentaryMax)}");
+
+        Log(verbose, stderr, "compare", $"fileCount=2 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
+        return 0;
     }
-    Log(verbose, "scan", $"fileCount={files.Count} totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-    return failed > 0 ? 1 : 0;
-}
 
-static int Normalize(string[] a)
-{
-    var commandTimer = Stopwatch.StartNew();
-    bool verbose = a.Contains("--verbose");
-    var positional = a.Where(arg => arg != "--verbose").ToArray();
+    private static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : Num(v);
 
-    if (positional.Length < 2)
+    // Fixed one decimal with '.' separator, right-aligned to 7 columns, independent of the machine's culture.
+    private static string Num(double v) => v.ToString("0.0", CultureInfo.InvariantCulture).PadLeft(7);
+
+    // Mean of the finite values only; -inf when there are none.
+    private static double FiniteMean(IEnumerable<double> values)
     {
-        Console.Error.WriteLine("usage: loudness normalize <input.wav> <output.wav> [targetLufs=-23|spotify|ebu|youtube|podcast] [ceilingDbtp=-1] [--verbose]");
-        return 1;
+        var finite = values.Where(double.IsFinite).ToList();
+        return finite.Count == 0 ? double.NegativeInfinity : finite.Average();
     }
 
-    string input = positional[0], output = positional[1];
+    private static string SignedLu(double v) => (v >= 0 ? "+" : "") + v.ToString("0.0", CultureInfo.InvariantCulture);
 
-    if (!File.Exists(input))
+    private static void Log(bool verbose, TextWriter stderr, string stage, string message)
     {
-        Log(verbose, "normalize", $"file={LogValue(input)} status=skipped reason=not-found");
-        Log(verbose, "normalize", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-        Console.Error.WriteLine($"File not found: {input}");
-        return 1;
+        if (verbose)
+            stderr.WriteLine($"[{DateTime.UtcNow:yyyy-MM-ddTHH:mm:ssZ}] {stage} {message}");
     }
 
-    double target = -23.0;
-    if (positional.Length > 2 && !CliArguments.TryParseTarget(positional[2], out target))
+    private static string LogValue(string value) => value.Any(char.IsWhiteSpace)
+        ? $"\"{value.Replace("\\", "\\\\").Replace("\"", "\\\"")}\""
+        : value;
+
+    private static void PrintUsage(TextWriter stdout)
     {
-        Console.Error.WriteLine($"Invalid target: '{positional[2]}'. Must be a finite number or one of: spotify, ebu, youtube, podcast.");
-        return 1;
+        stdout.WriteLine("loudness - EBU R128 / BS.1770 metering for NAudio");
+        stdout.WriteLine();
+        stdout.WriteLine(" loudness scan <input.wav> [input2.wav ...] or <directory> [--json] [--quiet] [--verbose]");
+        stdout.WriteLine(" loudness normalize <input.wav> <output.wav> [targetLufs=-23|spotify|ebu|youtube|podcast] [ceilingDbtp=-1] [--verbose]");
+        stdout.WriteLine(" loudness compare <fileA.wav> <fileB.wav> [mode] [--verbose]");
     }
-
-    double ceiling = -1.0;
-    if (positional.Length > 3 && !CliArguments.TryParseFinite(positional[3], out ceiling))
-    {
-        Console.Error.WriteLine($"Invalid ceiling: '{positional[3]}'. Must be a finite number in dBTP, e.g. -1.");
-        return 1;
-    }
-
-    var fileTimer = Stopwatch.StartNew();
-    Log(verbose, "normalize", $"file={LogValue(input)} status=start");
-    double gain;
-    using (var probe = new AudioFileReader(input))
-    {
-        var measured = probe.ToSampleProvider().MeasureLoudness();
-        gain = measured.GainToReach(target);
-        Console.WriteLine($"Measured {Fmt(measured.IntegratedLufs)} LUFS -> applying {SignedLu(gain)} LU");
-    }
-
-    using (var reader = new AudioFileReader(input))
-    {
-        var normalized = new LoudnessNormalizingSampleProvider(
-            reader.ToSampleProvider(), gain, ceiling);
-        WaveFileWriter.CreateWaveFile16(output, normalized);
-    }
-
-    Console.WriteLine($"Wrote {output}");
-    Log(verbose, "normalize", $"file={LogValue(input)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
-    Log(verbose, "normalize", $"fileCount=1 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-    return 0;
-}
-
-static int Compare(string[] a)
-{
-    var commandTimer = Stopwatch.StartNew();
-    bool verbose = a.Contains("--verbose");
-    var positional = a.Where(arg => arg != "--verbose").ToArray();
-
-    // Expected: compare <fileA.wav> <fileB.wav> [mode]
-    if (positional.Length < 2)
-    {
-        Console.Error.WriteLine("usage: loudness compare <fileA.wav> <fileB.wav> [mode] [--verbose]");
-        return 1;
-    }
-
-    string fileA = positional[0];
-    string fileB = positional[1];
-    // mode argument is currently unused; kept for future extension
-    // string mode = a.Length > 2 ? a[2] : "all";
-
-    if (!File.Exists(fileA))
-    {
-        Log(verbose, "compare", $"file={LogValue(fileA)} status=skipped reason=not-found");
-        Log(verbose, "compare", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-        Console.Error.WriteLine($"File not found: {fileA}");
-        return 1;
-    }
-
-    if (!File.Exists(fileB))
-    {
-        Log(verbose, "compare", $"file={LogValue(fileB)} status=skipped reason=not-found");
-        Log(verbose, "compare", $"fileCount=0 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-        Console.Error.WriteLine($"File not found: {fileB}");
-        return 1;
-    }
-
-    LoudnessAnalysis analysisA;
-    LoudnessAnalysis analysisB;
-
-    var fileTimer = Stopwatch.StartNew();
-    Log(verbose, "compare", $"file={LogValue(fileA)} status=start");
-    try
-    {
-        using var readerA = new AudioFileReader(fileA);
-        analysisA = readerA.MeasureLoudness();
-        Log(verbose, "compare", $"file={LogValue(fileA)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"Error processing {fileA}: {ex.Message}");
-        return 1;
-    }
-
-    fileTimer.Restart();
-    Log(verbose, "compare", $"file={LogValue(fileB)} status=start");
-    try
-    {
-        using var readerB = new AudioFileReader(fileB);
-        analysisB = readerB.MeasureLoudness();
-        Log(verbose, "compare", $"file={LogValue(fileB)} status=complete durationMs={fileTimer.ElapsedMilliseconds}");
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"Error processing {fileB}: {ex.Message}");
-        return 1;
-    }
-
-    Console.WriteLine("Metric\tFileA\tFileB\tDelta");
-    Console.WriteLine($"Integrated LUFS\t{Fmt(analysisA.IntegratedLufs)}\t{Fmt(analysisB.IntegratedLufs)}\t{Fmt(analysisA.IntegratedLufs - analysisB.IntegratedLufs)}");
-    Console.WriteLine($"True Peak dBTP\t{Fmt(analysisA.TruePeakDb)}\t{Fmt(analysisB.TruePeakDb)}\t{Fmt(analysisA.TruePeakDb - analysisB.TruePeakDb)}");
-    Console.WriteLine($"Momentary Max LUFS\t{Fmt(analysisA.MomentaryMax)}\t{Fmt(analysisB.MomentaryMax)}\t{Fmt(analysisA.MomentaryMax - analysisB.MomentaryMax)}");
-
-    Log(verbose, "compare", $"fileCount=2 totalElapsedMs={commandTimer.ElapsedMilliseconds}");
-    return 0;
-}
-
-static string Fmt(double v) => double.IsNegativeInfinity(v) ? " -inf" : Num(v);
-
-// Fixed one decimal with '.' separator, right-aligned to 7 columns, independent of the machine's culture.
-static string Num(double v) => v.ToString("0.0", CultureInfo.InvariantCulture).PadLeft(7);
-
-// Mean of the finite values only; -inf when there are none.
-static double FiniteMean(IEnumerable<double> values)
-{
-    var finite = values.Where(double.IsFinite).ToList();
-    return finite.Count == 0 ? double.NegativeInfinity : finite.Average();
-}
-
-static string SignedLu(double v) => (v >= 0 ? "+" : "") + v.ToString("0.0", CultureInfo.InvariantCulture);
-
-static void Log(bool verbose, string stage, string message)
-{
-    if (verbose)
-        Console.Error.WriteLine($"[{DateTime.UtcNow:yyyy-MM-ddTHH:mm:ssZ}] {stage} {message}");
-}
-
-static string LogValue(string value) => value.Any(char.IsWhiteSpace)
-    ? $"\"{value.Replace("\\", "\\\\").Replace("\"", "\\\"")}\""
-    : value;
-
-static void PrintUsage()
-{
-    Console.WriteLine("loudness - EBU R128 / BS.1770 metering for NAudio");
-    Console.WriteLine();
-    Console.WriteLine(" loudness scan <input.wav> [input2.wav ...] or <directory> [--json] [--quiet] [--verbose]");
-    Console.WriteLine(" loudness normalize <input.wav> <output.wav> [targetLufs=-23|spotify|ebu|youtube|podcast] [ceilingDbtp=-1] [--verbose]");
-    Console.WriteLine(" loudness compare <fileA.wav> <fileB.wav> [mode] [--verbose]");
 }
 
 /// <summary>

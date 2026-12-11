@@ -6,5 +6,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/NAudio.Loudness.Tests/NAudio.Loudness.Tests.csproj" />
     <Project Path="tests/NAudio.Loudness.IntegrationTests/NAudio.Loudness.IntegrationTests.csproj" />
+    <Project Path="tests/LoudnessCli.Tests/LoudnessCli.Tests.csproj" />
   </Folder>
 </Solution>
